@@ -1,6 +1,6 @@
 # vcp.nvim 🚀
 
-**VCP.nvim** 是 VCP (Visual Cognition Protocol) 生态的 Neovim 接入端。它将高性能 Agent 的认知能力直接注入到你的编辑器中，实现代码感知、智能重构与多话题协同。
+**VCP.nvim** 是 VCP (Variable & Command Protocol) 生态的 Neovim 接入端。它将高性能 Agent 的认知能力直接注入到你的编辑器中，实现代码感知、智能重构与多话题协同。
 
 ## 🛠️ 环境准备
 
