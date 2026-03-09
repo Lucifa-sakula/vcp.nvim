@@ -24,7 +24,6 @@ M.state = {
 function M.setup(opts)
     config.setup(opts)
 
-    -- 从 VCPChat settings.json 读取用户名
     local settings = require("vcp.utils").read_json(config.settings_path())
     if settings and settings.userName then
         M.state.user_name = settings.userName
@@ -32,7 +31,11 @@ function M.setup(opts)
 
     vim.api.nvim_create_user_command("VCPAgent", M.select_agent, {})
 
-    -- WebSocket 连接分布式工具节点（可选，不影响聊天发送）
+    -- 依赖倒置：各插件自行注册 subtask handler
+    require("vcp.vcp-plugins.file_ops").setup(websocket)
+    require("vcp.vcp-plugins.ci").setup()
+    require("vcp.vcp-plugins.migrate").setup()
+
     local ws_url = config.ws_url()
     if ws_url and ws_url ~= "" then
         websocket.connect(ws_url, config.vcp_key(), config.server_name())
@@ -43,7 +46,6 @@ end
 -- Agent 选择
 -- ============================================================
 function M.select_agent()
-    -- 保证 config.setup() 已执行（防止 plugin/ 未加载时直接调用 :VCPAgent）
     if not config.get("data_root") or config.get("data_root") == "" then
         config.setup({})
     end
@@ -91,7 +93,6 @@ function M.select_topic()
         }),
         sorter = conf.generic_sorter({}),
         attach_mappings = function(prompt_bufnr, map)
-            -- n: 新建话题
             map("n", "n", function()
                 actions.close(prompt_bufnr)
                 vim.ui.input({ prompt = "新话题名称: " }, function(name)
@@ -100,7 +101,6 @@ function M.select_topic()
                     end
                 end)
             end)
-            -- x: 删除话题
             map("n", "x", function()
                 local s = action_state.get_selected_entry()
                 if s then
@@ -113,7 +113,6 @@ function M.select_topic()
                     end)
                 end
             end)
-            -- Enter: 进入话题
             actions.select_default:replace(function()
                 local s = action_state.get_selected_entry()
                 actions.close(prompt_bufnr)
@@ -140,21 +139,126 @@ function M.activate_workspace(topic_id)
 end
 
 -- ============================================================
+-- [nvim-read] 解析：从 content 中提取所有 [nvim-read:Agent] 标记
+-- 读取对应文件内容，以 [nvim-view] 块形式返回附加上下文字符串
+-- ============================================================
+local function resolve_nvim_read(content)
+    local extra_blocks = {}
+    -- 匹配格式：[nvim-read:AgentName] [path] /abs/path
+    for agent, path in content:gmatch("%[nvim%-read:([^%]]+)%]%s*%[path%]%s*([^\n%[]+)") do
+        path = vim.trim(path)
+        if path ~= "" then
+            if vim.fn.filereadable(path) == 1 then
+                local file_content = table.concat(vim.fn.readfile(path), "\n")
+                local block = string.format(
+                    "[nvim-read-result:%s]\n[nvim-view:%s]\n%s\n[nvim-view-end:%s]\n[nvim-read-result-end:%s]",
+                    agent, path, file_content, path, agent
+                )
+                table.insert(extra_blocks, block)
+                vim.schedule(function()
+                    vim.notify("VCP [nvim-read]: 已注入 " .. path, vim.log.levels.INFO)
+                end)
+            else
+                vim.schedule(function()
+                    vim.notify("VCP [nvim-read]: 文件不可读 " .. path, vim.log.levels.WARN)
+                end)
+            end
+        end
+    end
+    return table.concat(extra_blocks, "\n")
+end
+
+-- ============================================================
+-- [nvim-log] 捕获：注册 Neovim quickfix / terminal job 输出监听
+-- 当用户在 VCP 工作区内执行 :make 或 jobstart 时，
+-- 自动捕获输出并以 [nvim-log:AgentName] 块追加到对话上下文
+-- ============================================================
+local log_capture = {
+    enabled  = false,
+    buffer   = {},
+    job_id   = nil,
+}
+
+-- 启动一次性日志捕获（执行外部命令并捕获输出）
+-- cmd: string  要执行的 shell 命令
+-- on_done: function(compressed_log)  捕获完成回调
+function M.capture_log(cmd, on_done)
+    log_capture.buffer = {}
+    log_capture.enabled = true
+
+    local key_patterns = {
+        "[Ee]rror", "[Ww]arning", "FAIL", "PASS",
+        "Exception", "Traceback", "assert",
+        "✓", "✗", "passed", "failed",
+    }
+
+    log_capture.job_id = vim.fn.jobstart(cmd, {
+        stdout_buffered = false,
+        stderr_buffered = false,
+        on_stdout = function(_, data, _)
+            for _, line in ipairs(data) do
+                if vim.trim(line) ~= "" then
+                    table.insert(log_capture.buffer, line)
+                end
+            end
+        end,
+        on_stderr = function(_, data, _)
+            for _, line in ipairs(data) do
+                if vim.trim(line) ~= "" then
+                    table.insert(log_capture.buffer, "[stderr] " .. line)
+                end
+            end
+        end,
+        on_exit = function(_, exit_code, _)
+            log_capture.enabled = false
+            -- 压缩日志：只保留关键行
+            local key_lines = {}
+            for _, l in ipairs(log_capture.buffer) do
+                for _, p in ipairs(key_patterns) do
+                    if l:find(p) then
+                        table.insert(key_lines, vim.trim(l))
+                        break
+                    end
+                end
+            end
+            local status = exit_code == 0 and "✓ 成功" or "✗ 失败 (exit " .. exit_code .. ")"
+            local summary = "[nvim-log] " .. status
+            if #key_lines > 0 then
+                local kept = {}
+                for i = 1, math.min(15, #key_lines) do
+                    table.insert(kept, key_lines[i])
+                end
+                summary = summary .. "\n" .. table.concat(kept, "\n")
+            end
+            if on_done then on_done(summary) end
+        end,
+    })
+end
+
+-- 将 [nvim-log] 注入当前对话上下文并触发新一轮请求
+function M.inject_log_and_send(log_content)
+    local agent_name = M.state.agent_name or "nvim"
+    local log_block = string.format("[nvim-log:%s]\n%s\n[nvim-log-end:%s]", agent_name, log_content, agent_name)
+    M.send_user_message(log_block)
+end
+
+-- ============================================================
 -- 发送消息（HTTP SSE 流式）
 -- ============================================================
 function M.send_user_message(content)
     local _ui     = require("vcp.ui")
     local _topics = require("vcp.topics")
-    local _config = config  -- 直接使用顶部已 require 的 config，避免重新加载丢失 setup 状态
+    local _config = config
 
-    -- 获取当前编辑器打开的真实文件路径（使用 ui 的智能检测，跳过 NvimTree/VCP buffer）
+    -- ── [nvim-read] 解析：检测 content 中的文件注入请求 ──
+    local read_extra = resolve_nvim_read(content)
+
+    -- ── 当前编辑器文件上下文 ──
     local editor_path, editor_file_content = _ui.get_editor_file_content()
     local path_prefix = ""
     if editor_path then
         path_prefix = "[nvim-path:" .. editor_path .. "]\n"
     end
-
-    -- 构建 nvim-view 上下文块（将当前打开的文件内容打包进动态折叠上下文）
     local view_block = ""
     if editor_path and editor_file_content then
         view_block = "[nvim-view]\n" .. editor_file_content .. "\n[nvim-view-end]\n"
@@ -162,7 +266,7 @@ function M.send_user_message(content)
 
     local full_content = path_prefix .. content
 
-    -- 立即写入本地历史 & 更新 UI（用户消息）
+    -- 写入本地历史 & 更新 UI
     _topics.append_to_history(M.state.agent_id, M.state.topic_id, {
         role    = "user",
         content = full_content,
@@ -170,43 +274,51 @@ function M.send_user_message(content)
     })
     _ui.append_user_message(full_content)
 
-    -- 构建发送到 VCP 的完整消息列表（含历史）
-    local history  = _topics.load_history(M.state.agent_id, M.state.topic_id)
+    -- ── 构建发送给模型的消息列表 ──
+    -- system prompt 始终在头部
     local messages = {}
-
-    -- 注入 nvim 专属系统提示词（只从 nvim-config.json 读，不使用 config.json 的 systemPrompt）
     local nvim_prompt = _topics.load_nvim_system_prompt(M.state.agent_id)
     if nvim_prompt then
         table.insert(messages, { role = "system", content = nvim_prompt })
     else
-        vim.notify("VCP: 未找到 nvim-config.json 或 systemPrompt 字段，将不注入系统提示词", vim.log.levels.WARN)
+        vim.notify("VCP: 未找到 nvim-config.json 或 systemPrompt 字段", vim.log.levels.WARN)
     end
+
+    -- 上下文窗口截断：读取 contextDepth，只发最近 N 轮给模型
+    -- 本地历史文件始终保留完整记录
+    local depth = _topics.load_context_depth(M.state.agent_id)
+    local history = _topics.load_history_windowed(M.state.agent_id, M.state.topic_id, depth)
 
     for _, msg in ipairs(history) do
         if msg.role ~= "system" then
             table.insert(messages, { role = msg.role, content = msg.content or "" })
         end
     end
-    -- 将 nvim-view 上下文附加到最后一条 user 消息（动态折叠上下文）
-    if view_block ~= "" and #messages > 0 then
+
+    -- 将 nvim-view + nvim-read 附加到最后一条 user 消息
+    if #messages > 0 then
         local last = messages[#messages]
         if last.role == "user" then
-            last.content = last.content .. "\n" .. view_block
+            if view_block ~= "" then
+                last.content = last.content .. "\n" .. view_block
+            end
+            if read_extra ~= "" then
+                last.content = last.content .. "\n" .. read_extra
+            end
         end
     end
 
-    -- 序列化请求体到临时文件（避免 shell 转义问题）
+    -- ── HTTP 请求 ──
     local api_url = _config.api_url() .. "/v1/chat/completions"
     local vcp_key = _config.vcp_key()
     local model   = _config.model()
 
-    -- 优先用 Agent 自身配置的 model，其次 config.model()，最后回退到 DefaultModel
     local effective_model = M.state.agent_model
     if not effective_model or effective_model == "" or effective_model == "default" then
         effective_model = model
     end
     if not effective_model or effective_model == "" or effective_model == "default" then
-        effective_model = "claude-sonnet-4-6"  -- 兜底，与 Agent 默认 model 一致
+        effective_model = "claude-sonnet-4-6"
     end
 
     local req_body = {
@@ -232,11 +344,12 @@ function M.send_user_message(content)
     fh:write(body_json)
     fh:close()
 
-    -- SSE 流式累积缓冲
     local assistant_chunks = {}
-    local stream_started   = false  -- 是否已插入 assistant header
+    local stream_started   = false
 
-    vim.fn.jobstart({
+    _ui.state.stream_job_id = nil
+
+    local job_id = vim.fn.jobstart({
         "curl", "-sN",
         "-X", "POST",
         "-H", "Content-Type: application/json",
@@ -248,15 +361,17 @@ function M.send_user_message(content)
         stdout_buffered = false,
 
         on_stdout = function(_, data, _)
+            if _ui.state.stream_job_id == nil then
+                _ui.state.stream_job_id = job_id
+            end
             for _, line in ipairs(data) do
-                -- trim
                 line = line:gsub("^%s+", ""):gsub("%s+$", "")
                 if not line:match("^data: ") then goto continue end
 
                 local raw = line:sub(7)
 
                 if raw == "[DONE]" then
-                    -- 流结束：把累积内容写入历史
+                    _ui.state.stream_job_id = nil
                     local full_reply = table.concat(assistant_chunks, "")
                     if full_reply ~= "" then
                         topics.append_to_history(M.state.agent_id, M.state.topic_id, {
@@ -264,6 +379,15 @@ function M.send_user_message(content)
                             content = full_reply,
                             name    = M.state.agent_name,
                         })
+                        vim.schedule(function()
+                            local buf = _ui.state.history_buf
+                            if buf and vim.api.nvim_buf_is_valid(buf) then
+                                vim.bo[buf].modifiable = true
+                                local count = vim.api.nvim_buf_line_count(buf)
+                                vim.api.nvim_buf_set_lines(buf, count, count, false, { "", "[reroll]" })
+                                vim.bo[buf].modifiable = false
+                            end
+                        end)
                     end
                     os.remove(tmp)
                 else
@@ -271,10 +395,9 @@ function M.send_user_message(content)
                     if ok2 and type(parsed) == "table" and parsed.choices then
                         local delta = parsed.choices[1] and parsed.choices[1].delta
                         local chunk = delta and delta.content
-                        if chunk and chunk ~= "" then
+                        if type(chunk) == "string" and chunk ~= "" then
                             table.insert(assistant_chunks, chunk)
                             vim.schedule(function()
-                                -- 首个 token：先插入 assistant header
                                 if not stream_started then
                                     stream_started = true
                                     _ui.begin_stream_message(M.state.agent_name)
@@ -299,6 +422,7 @@ function M.send_user_message(content)
         end,
 
         on_exit = function(_, code, _)
+            _ui.state.stream_job_id = nil
             if code ~= 0 then
                 vim.schedule(function()
                     vim.notify("VCP: 请求失败 (curl exit " .. code .. ")", vim.log.levels.ERROR)

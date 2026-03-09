@@ -1,4 +1,5 @@
 -- lua/vcp/ui.lua
+local protocol = require("vcp.protocol")
 local M = {}
 
 M.state = {
@@ -11,6 +12,9 @@ M.state = {
     topic_id     = nil,
     agent_name   = nil,
     user_name    = nil,
+    stream_job_id  = nil,
+    stream_started = false,
+    task_blocks    = {},
 }
 
 -- ============================================================
@@ -41,9 +45,7 @@ end
 function M.get_editor_file_path()
     if M.state.editor_win and vim.api.nvim_win_is_valid(M.state.editor_win) then
         local buf = vim.api.nvim_win_get_buf(M.state.editor_win)
-        if is_real_file_buf(buf) then
-            return vim.api.nvim_buf_get_name(buf)
-        end
+        if is_real_file_buf(buf) then return vim.api.nvim_buf_get_name(buf) end
     end
     for _, win in ipairs(vim.api.nvim_list_wins()) do
         local buf = vim.api.nvim_win_get_buf(win)
@@ -64,14 +66,16 @@ function M.get_editor_file_content()
 end
 
 -- ============================================================
--- 语义块识别
+-- 语义块识别（含 task-line 块）
 -- ============================================================
 local function process_message_content(content, agent_name)
+    content = protocol.resolve_agent_placeholders(content, agent_name)
     local lines = vim.split(content, "\n")
     local processed = {}
     local i = 1
     while i <= #lines do
         local line = lines[i]
+
         if line:find("<<<", 1, true) and line:find("TOOL_REQUEST", 1, true)
             and not line:find("END_TOOL_REQUEST", 1, true) then
             local block = { line }
@@ -82,6 +86,7 @@ local function process_message_content(content, agent_name)
                 i = i + 1
             end
             table.insert(processed, { type = "vcp-tool", original = block })
+
         elseif line:find("[[VCP", 1, true) and line:find("调用结果", 1, true) then
             local block = { line }
             i = i + 1
@@ -91,6 +96,22 @@ local function process_message_content(content, agent_name)
                 i = i + 1
             end
             table.insert(processed, { type = "vcp-tool-info", original = block })
+
+        elseif line:match("^%[nvim%-task%-line:") then
+            local block_lines = { line }
+            i = i + 1
+            while i <= #lines do
+                table.insert(block_lines, lines[i])
+                if lines[i]:match("^%[nvim%-task%-line%-end:") then break end
+                i = i + 1
+            end
+            local parsed = protocol.parse_task_lines(block_lines, agent_name)
+            table.insert(processed, {
+                type     = "task-line",
+                original = block_lines,
+                block    = parsed[1],
+            })
+
         elseif line:match("^```") then
             local block = { line }
             i = i + 1
@@ -100,6 +121,7 @@ local function process_message_content(content, agent_name)
                 i = i + 1
             end
             table.insert(processed, { type = "nvim-code", original = block })
+
         else
             table.insert(processed, { type = "text", content = line })
         end
@@ -114,11 +136,21 @@ local function segments_to_lines(segments, agent_name)
     for _, seg in ipairs(segments) do
         if seg.type == "text" then
             table.insert(out, seg.content)
+        elseif seg.type == "task-line" then
+            table.insert(out, "[task-line:" .. name .. "]")
+            if seg.block then
+                for _, st in ipairs(seg.block.subtasks) do
+                    local checkbox = st.checked and "[x]" or "[ ]"
+                    local summary = st.path or st.cmd or (st.steps and table.concat(st.steps, " | ")) or ""
+                    table.insert(out, string.format("  %s :%s %s", checkbox, st.type, summary))
+                end
+            else
+                for _, l in ipairs(seg.original) do table.insert(out, l) end
+            end
+            table.insert(out, "[task-line-end:" .. name .. "]")
         else
             table.insert(out, "[" .. seg.type .. ":" .. name .. "]")
-            for _, l in ipairs(seg.original) do
-                table.insert(out, l)
-            end
+            for _, l in ipairs(seg.original) do table.insert(out, l) end
             table.insert(out, "[" .. seg.type .. "-end:" .. name .. "]")
         end
     end
@@ -138,10 +170,11 @@ function M.clear_all_vcp_buffers()
 end
 
 function M.open_workspace(agent_id, topic_id, history, agent_name, user_name)
-    M.state.agent_id   = agent_id
-    M.state.topic_id   = topic_id
-    M.state.agent_name = agent_name
-    M.state.user_name  = user_name
+    M.state.agent_id    = agent_id
+    M.state.topic_id    = topic_id
+    M.state.agent_name  = agent_name
+    M.state.user_name   = user_name
+    M.state.task_blocks = {}
 
     M.clear_all_vcp_buffers()
     pcall(vim.cmd, "only")
@@ -174,6 +207,7 @@ function M.render_history(history)
     local buf = M.state.history_buf
     if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
     vim.bo[buf].modifiable = true
+    M.state.task_blocks = {}
 
     local raw = { "# VCP Chat: " .. tostring(M.state.agent_name), "" }
     for _, msg in ipairs(history) do
@@ -181,6 +215,12 @@ function M.render_history(history)
             local who = (msg.role == "user") and M.state.user_name or M.state.agent_name
             table.insert(raw, "### " .. (msg.role == "user" and "\xf0\x9f\x91\xa4 " or "\xf0\x9f\xa4\x96 ") .. tostring(who))
             local segments = process_message_content(msg.content or "", M.state.agent_name)
+            -- 记录 task-line 块在 buffer 中的起始行
+            for _, seg in ipairs(segments) do
+                if seg.type == "task-line" and seg.block then
+                    M.state.task_blocks[#raw + 1] = seg.block
+                end
+            end
             local seg_lines = segments_to_lines(segments, M.state.agent_name)
             for _, l in ipairs(seg_lines) do table.insert(raw, l) end
             table.insert(raw, "")
@@ -210,8 +250,37 @@ function M.render_history(history)
     end
 
     local opts = { buffer = buf, silent = true }
-    vim.keymap.set("n", "<CR>", function() vim.cmd("normal! za") end, opts)
-    vim.keymap.set("n", "a", function() M.apply_block_to_editor() end, opts)
+
+    vim.keymap.set("n", "<CR>", function()
+        local lnum = vim.api.nvim_win_get_cursor(M.state.history_win)[1]
+        local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+        if vim.trim(line) == "[reroll]" then
+            M.do_reroll(); return
+        end
+        if line:match("^%s+%[[ x]%]%s+:") then
+            M.toggle_subtask_checkbox(lnum); return
+        end
+        vim.cmd("normal! za")
+    end, opts)
+
+    vim.keymap.set("n", "<Space>", function()
+        local lnum = vim.api.nvim_win_get_cursor(M.state.history_win)[1]
+        local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+        if line:match("^%s+%[[ x]%]%s+:") then M.toggle_subtask_checkbox(lnum) end
+    end, opts)
+
+    vim.keymap.set("n", "a", function()
+        local lnum = vim.api.nvim_win_get_cursor(M.state.history_win)[1]
+        if M.cursor_in_task_block(lnum) then
+            M.execute_checked_subtasks(lnum)
+        else
+            M.apply_block_to_editor()
+        end
+    end, opts)
+
+    vim.keymap.set("n", "<F5>", function() M.stop_stream() end, opts)
+    vim.keymap.set("i", "<F5>", function() M.stop_stream() end, { buffer = buf, silent = true })
+
     local function go_back()
         M.clear_all_vcp_buffers()
         pcall(vim.cmd, "only")
@@ -219,6 +288,144 @@ function M.render_history(history)
     end
     vim.keymap.set("n", "<C-b>", go_back, opts)
     vim.keymap.set("n", "<Esc>", go_back, opts)
+end
+
+-- ============================================================
+-- F5 截停
+-- ============================================================
+function M.stop_stream()
+    if M.state.stream_job_id then
+        vim.fn.jobstop(M.state.stream_job_id)
+        M.state.stream_job_id = nil
+        vim.notify("VCP: 流式输出已截停", vim.log.levels.INFO)
+        local buf = M.state.history_buf
+        if buf and vim.api.nvim_buf_is_valid(buf) then
+            vim.bo[buf].modifiable = true
+            local count = vim.api.nvim_buf_line_count(buf)
+            vim.api.nvim_buf_set_lines(buf, count, count, false, { "", "[reroll]" })
+            vim.bo[buf].modifiable = false
+        end
+    else
+        vim.notify("VCP: 当前没有进行中的流式输出", vim.log.levels.WARN)
+    end
+end
+
+-- ============================================================
+-- [reroll] 重试
+-- ============================================================
+function M.do_reroll()
+    local topics = require("vcp.topics")
+    local history = topics.load_history(M.state.agent_id, M.state.topic_id)
+
+    -- 移除最后一条 assistant 消息
+    local removed_assistant = false
+    local last_user_content = nil
+    local new_history = {}
+    for i = #history, 1, -1 do
+        if not removed_assistant and history[i].role == "assistant" then
+            removed_assistant = true
+        else
+            table.insert(new_history, 1, history[i])
+        end
+    end
+    if not removed_assistant then
+        vim.notify("VCP: 没有可重试的 assistant 消息", vim.log.levels.WARN); return
+    end
+
+    -- 找最后一条 user 消息，从 new_history 中取出
+    for i = #new_history, 1, -1 do
+        if new_history[i].role == "user" then
+            last_user_content = new_history[i].content
+            table.remove(new_history, i)
+            break
+        end
+    end
+    if not last_user_content then
+        vim.notify("VCP: 找不到对应的 user 消息", vim.log.levels.WARN); return
+    end
+
+    local utils = require("vcp.utils")
+    local path = require("vcp.config").topic_history_path(M.state.agent_id, M.state.topic_id)
+    utils.write_json(path, new_history)
+
+    M.render_history(new_history)
+    vim.notify("VCP: 正在重试...", vim.log.levels.INFO)
+    require("vcp").send_user_message(last_user_content)
+end
+
+-- ============================================================
+-- task-line 复选框交互
+-- ============================================================
+function M.cursor_in_task_block(lnum)
+    local buf = M.state.history_buf
+    for l = lnum, 1, -1 do
+        local line = vim.api.nvim_buf_get_lines(buf, l - 1, l, false)[1] or ""
+        if line:match("^%[task%-line:") then return true, l end
+        if line:match("^%[task%-line%-end:") then return false end
+    end
+    return false
+end
+
+function M.toggle_subtask_checkbox(lnum)
+    local buf = M.state.history_buf
+    local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+    local new_line
+    if line:find("%[ %]") then
+        new_line = line:gsub("%[ %]", "[x]", 1)
+    elseif line:find("%[x%]") then
+        new_line = line:gsub("%[x%]", "[ ]", 1)
+    else return end
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, lnum - 1, lnum, false, { new_line })
+    vim.bo[buf].modifiable = false
+    M.sync_checkbox_state_from_buf()
+end
+
+function M.sync_checkbox_state_from_buf()
+    local buf = M.state.history_buf
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local current_block = nil
+    local subtask_idx = 0
+    for i, line in ipairs(lines) do
+        if line:match("^%[task%-line:") then
+            subtask_idx = 0
+            current_block = M.state.task_blocks[i]
+        elseif line:match("^%[task%-line%-end:") then
+            current_block = nil
+        elseif current_block and line:match("^%s+%[[ x]%]%s+:") then
+            subtask_idx = subtask_idx + 1
+            if current_block.subtasks[subtask_idx] then
+                current_block.subtasks[subtask_idx].checked = line:find("%[x%]") ~= nil
+            end
+        end
+    end
+end
+
+function M.execute_checked_subtasks(lnum)
+    local block = nil
+    for start_ln, b in pairs(M.state.task_blocks) do
+        local end_approx = start_ln + #b.subtasks + 2
+        if lnum >= start_ln and lnum <= end_approx then
+            block = b; break
+        end
+    end
+    if not block then
+        vim.notify("VCP: 未找到 task-line 块", vim.log.levels.WARN); return
+    end
+    M.sync_checkbox_state_from_buf()
+    local checked_count = 0
+    for _, st in ipairs(block.subtasks) do
+        if st.checked then checked_count = checked_count + 1 end
+    end
+    if checked_count == 0 then
+        vim.notify("VCP: 没有勾选任何子任务（用 <Space>/<CR> 勾选）", vim.log.levels.WARN); return
+    end
+    local ctx = { agent_id = M.state.agent_id, topic_id = M.state.topic_id, agent_name = M.state.agent_name }
+    local results = {}
+    protocol.execute_block(block, ctx, function(st, result)
+        table.insert(results, string.format(":%s %s → %s", st.type, st.path or st.cmd or "", result))
+    end)
+    vim.notify("VCP task-line 执行完成:\n" .. table.concat(results, "\n"), vim.log.levels.INFO)
 end
 
 -- ============================================================
@@ -256,8 +463,7 @@ function M.apply_block_to_editor()
         end
     end
     if #content_lines == 0 then
-        vim.notify("VCP: block is empty", vim.log.levels.WARN)
-        return
+        vim.notify("VCP: block is empty", vim.log.levels.WARN); return
     end
 
     local start_line = vim.api.nvim_buf_get_lines(buf, fold_start - 1, fold_start, false)[1] or ""
@@ -298,8 +504,10 @@ function M.begin_stream_message(agent_name)
     if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
     vim.bo[buf].modifiable = true
     local count = vim.api.nvim_buf_line_count(buf)
-    vim.api.nvim_buf_set_lines(buf, count, count, false, { "", "### \xf0\x9f\xa4\x96 " .. (agent_name or M.state.agent_name or "Agent"), "" })
+    vim.api.nvim_buf_set_lines(buf, count, count, false,
+        { "", "### \xf0\x9f\xa4\x96 " .. (agent_name or M.state.agent_name or "Agent"), "" })
     vim.bo[buf].modifiable = false
+    M.state.stream_started = true
 end
 
 function M.stream_append(chunk)
@@ -371,6 +579,8 @@ function M.setup_input_buffer()
             vim.notify("VCP: empty message", vim.log.levels.WARN)
         end
     end, { buffer = buf })
+    vim.keymap.set("n", "<F5>", function() M.stop_stream() end, { buffer = buf, silent = true })
+    vim.keymap.set("i", "<F5>", function() M.stop_stream() end, { buffer = buf, silent = true })
 end
 
 return M

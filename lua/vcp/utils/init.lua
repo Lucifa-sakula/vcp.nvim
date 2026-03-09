@@ -7,7 +7,7 @@ function M.read_json(path)
   end
   
   local content = table.concat(vim.fn.readfile(path), "\n")
-  local ok, data = pcall(vim.json.decode, content)
+  local ok, data = pcall(vim.fn.json_decode, content)
   
   if ok then
     return data
@@ -21,7 +21,8 @@ function M.write_json(path, data)
   local dir = vim.fn.fnamemodify(path, ":h")
   vim.fn.mkdir(dir, "p")
   
-  local content = vim.json.encode(data)
+  local ok_enc, content = pcall(vim.fn.json_encode, data)
+  if not ok_enc then return false end
   local file = io.open(path, "w")
   
   if file then
