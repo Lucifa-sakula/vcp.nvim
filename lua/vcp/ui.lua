@@ -77,7 +77,8 @@ local function process_message_content(content, agent_name)
         local line = lines[i]
 
         if line:find("<<<", 1, true) and line:find("TOOL_REQUEST", 1, true)
-            and not line:find("END_TOOL_REQUEST", 1, true) then
+            and not line:find("END_TOOL_REQUEST", 1, true)
+            and not line:find("TOOL_REQUEST_NVIM", 1, true) then
             local block = { line }
             i = i + 1
             while i <= #lines do
@@ -468,6 +469,29 @@ function M.apply_block_to_editor()
 
     local start_line = vim.api.nvim_buf_get_lines(buf, fold_start - 1, fold_start, false)[1] or ""
     local is_code = start_line:match("^%[nvim%-code:")
+
+    -- plugin-main 特供块：落盘瞬间剥离 _NVIM 后缀，上下文历史保留原版
+    local has_nvim_marker = false
+    for _, cl in ipairs(content_lines) do
+        if cl:find("TOOL_REQUEST_NVIM", 1, true) then
+            has_nvim_marker = true
+            break
+        end
+    end
+    if has_nvim_marker then
+        local stripped = {}
+        for _, cl in ipairs(content_lines) do
+            table.insert(stripped, (cl:gsub("TOOL_REQUEST_NVIM", "TOOL_REQUEST")))
+        end
+        if not M.state.editor_win or not vim.api.nvim_win_is_valid(M.state.editor_win) then
+            vim.notify("VCP: editor window invalid", vim.log.levels.ERROR); return
+        end
+        vim.api.nvim_set_current_win(M.state.editor_win)
+        local pos = vim.api.nvim_win_get_cursor(0)
+        vim.api.nvim_buf_set_lines(vim.api.nvim_get_current_buf(), pos[1], pos[1], false, stripped)
+        vim.notify("VCP: [TOOL_REQUEST_NVIM] 已剥离 _NVIM 后缀并写入", vim.log.levels.INFO)
+        return
+    end
 
     if is_code then
         if content_lines[1] and content_lines[1]:match("^```") then table.remove(content_lines, 1) end
