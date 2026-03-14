@@ -80,16 +80,42 @@ function M.settings_path()
     if root == "" then return "/tmp/vcp_invalid/settings.json" end
     return root .. "/AppData/settings.json"
 end
+-- 在 agents_dir 下找 agent_id 对应的实际目录前缀（兼容 _Agent_ / _agent_ / _AGENT_）
+local function find_agent_dir(agent_id)
+    local base = M.agents_dir()
+    local prefixes = { "_Agent_", "_agent_", "_AGENT_" }
+    for _, prefix in ipairs(prefixes) do
+        local candidate = base .. "/" .. prefix .. agent_id
+        if vim.fn.isdirectory(candidate) == 1 then
+            return candidate
+        end
+    end
+    -- fallback：返回默认路径（目录可能尚未创建，如 create_topic 场景）
+    return base .. "/_Agent_" .. agent_id
+end
+
+local function find_userdata_agent_dir(agent_id)
+    local base = M.userdata_dir()
+    local prefixes = { "_Agent_", "_agent_", "_AGENT_" }
+    for _, prefix in ipairs(prefixes) do
+        local candidate = base .. "/" .. prefix .. agent_id
+        if vim.fn.isdirectory(candidate) == 1 then
+            return candidate
+        end
+    end
+    return base .. "/_Agent_" .. agent_id
+end
+
 function M.agent_config_path(agent_id)
-    return M.agents_dir() .. "/_Agent_" .. agent_id .. "/config.json"
+    return find_agent_dir(agent_id) .. "/config.json"
 end
 
 -- nvim 专属配置文件路径（提示词从这里读，不使用 config.json 的 systemPrompt）
 function M.nvim_config_path(agent_id)
-    return M.agents_dir() .. "/_Agent_" .. agent_id .. "/nvim-config.json"
+    return find_agent_dir(agent_id) .. "/nvim-config.json"
 end
 function M.topic_history_path(agent_id, topic_id)
-    return M.userdata_dir() .. "/_Agent_" .. agent_id .. "/topics/" .. topic_id .. "/history.json"
+    return find_userdata_agent_dir(agent_id) .. "/topics/" .. topic_id .. "/history.json"
 end
 
 return M

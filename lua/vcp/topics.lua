@@ -9,7 +9,7 @@ function M.list_agents()
     local ok, entries = pcall(vim.fn.readdir, agents_dir)
     if not ok then return {} end
     for _, entry in ipairs(entries) do
-        local agent_id = entry:match("^_Agent_(.+)$")
+        local agent_id = entry:match("^[_][Aa][Gg][Ee][Nn][Tt][_](.+)$")
         if agent_id then
             local config_path = agents_dir .. "/" .. entry .. "/config.json"
             local data = utils.read_json(config_path)
