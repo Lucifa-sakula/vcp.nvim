@@ -496,18 +496,81 @@ function M.apply_block_to_editor()
     if is_code then
         if content_lines[1] and content_lines[1]:match("^```") then table.remove(content_lines, 1) end
         if content_lines[#content_lines] and content_lines[#content_lines]:match("^```") then table.remove(content_lines, #content_lines) end
-        vim.ui.select({ "1. Replace entire file", "2. Insert at cursor" }, { prompt = "Apply code:" }, function(choice)
+        vim.ui.select({
+            "1. Replace entire file",
+            "2. Insert at cursor",
+            "3. Replace specific function/class (LSP)",
+        }, { prompt = "Apply code:" }, function(choice)
             if not choice then return end
             if not M.state.editor_win or not vim.api.nvim_win_is_valid(M.state.editor_win) then
                 vim.notify("VCP: editor window invalid", vim.log.levels.ERROR); return
             end
             vim.api.nvim_set_current_win(M.state.editor_win)
             local ed = vim.api.nvim_get_current_buf()
+
             if choice:match("1") then
+                -- 全量替换 + 全文重排版
                 vim.api.nvim_buf_set_lines(ed, 0, -1, false, content_lines)
-            else
+                vim.schedule(function() vim.cmd("normal! gg=G") end)
+
+            elseif choice:match("2") then
+                -- 光标处插入 + 局部排版
                 local pos = vim.api.nvim_win_get_cursor(0)
                 vim.api.nvim_buf_set_lines(ed, pos[1], pos[1], false, content_lines)
+                vim.schedule(function()
+                    vim.cmd(string.format("normal! %dG=%dG",
+                        pos[1] + 1, pos[1] + #content_lines))
+                end)
+
+            elseif choice:match("3") then
+                -- LSP 符号查询 → 选函数 → 精准替换 + 局部排版
+                local params = { textDocument = vim.lsp.util.make_text_document_params(ed) }
+                local results_dict = vim.lsp.buf_request_sync(ed, "textDocument/documentSymbol", params, 2000)
+
+                if not results_dict or vim.tbl_isempty(results_dict) then
+                    vim.notify("VCP: LSP 未就绪或无符号信息，请先确保 LSP 已启动", vim.log.levels.WARN)
+                    return
+                end
+
+                local symbols = {}
+                local function extract_symbols(items, prefix)
+                    for _, item in ipairs(items) do
+                        -- kind: 5=Class 6=Method 12=Function
+                        if item.kind == 5 or item.kind == 6 or item.kind == 12 then
+                            local range = item.range or (item.location and item.location.range)
+                            if range then
+                                table.insert(symbols, { name = prefix .. item.name, kind = item.kind, range = range })
+                            end
+                        end
+                        if item.children then extract_symbols(item.children, prefix .. item.name .. ".") end
+                    end
+                end
+
+                for _, res in pairs(results_dict) do
+                    if res.result then extract_symbols(res.result, "") end
+                end
+
+                if #symbols == 0 then
+                    vim.notify("VCP: 未找到可替换的函数或类", vim.log.levels.WARN); return
+                end
+                table.sort(symbols, function(a, b) return a.range.start.line < b.range.start.line end)
+
+                vim.ui.select(symbols, {
+                    prompt = "Select target to replace:",
+                    format_item = function(item)
+                        local k = item.kind == 5 and "[Class]" or (item.kind == 6 and "[Method]" or "[Func]")
+                        return string.format("%s %s  (L%d)", k, item.name, item.range.start.line + 1)
+                    end,
+                }, function(selected)
+                    if not selected then return end
+                    local s = selected.range.start.line
+                    local e = selected.range["end"].line
+                    vim.api.nvim_buf_set_lines(ed, s, e + 1, false, content_lines)
+                    vim.schedule(function()
+                        vim.cmd(string.format("normal! %dG=%dG", s + 1, s + #content_lines))
+                        vim.notify(string.format("VCP: 已替换 %s 并重新排版", selected.name), vim.log.levels.INFO)
+                    end)
+                end)
             end
         end)
     else

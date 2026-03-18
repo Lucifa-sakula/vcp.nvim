@@ -81,6 +81,7 @@ function M.parse_subtask_fields(type_name, agent, rest)
         type     = type_name,
         agent    = agent,
         path     = nil,
+        symbol   = nil,   -- 目标函数/类名，用于 LSP 精准替换
         content  = nil,
         cmd      = nil,
         steps    = nil,
@@ -91,6 +92,9 @@ function M.parse_subtask_fields(type_name, agent, rest)
 
     local path_val = rest:match("%[path%]%s+([^%[]+)")
     if path_val then st.path = vim.trim(path_val) end
+
+    local symbol_val = rest:match("%[symbol%]%s+([^%[]+)")
+    if symbol_val then st.symbol = vim.trim(symbol_val) end
 
     local set_val = rest:match("%[set%]%s*(.*)")
     if set_val then
