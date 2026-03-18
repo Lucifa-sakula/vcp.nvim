@@ -294,3 +294,33 @@ lua/vcp/
 - [ ] 后端协议级上下文折叠（`[nvim-view]` token 级按需展开，需后端支持）
 - [ ] Vim help 格式文档
 - [ ] 演示录屏
+---
+
+## 🧪 VCP-AutoLab (沙盒自检分支)
+
+本分支 (`autolab`) 是通往“自动化实验室”的先行版本，重点打通了 **开发-测试-修复** 的全链路闭环。
+
+### 核心特性
+1. **异步 CI 执行**：重构了 `:ci` 子任务处理器。原有的同步阻塞执行已升级为基于 `jobstart` 的异步模式，长耗时的 Docker 构建或测试任务不再卡死 Neovim 界面。
+2. **专用 `:test` 子任务类型**：
+   - **结构化解析**：内置对 Jest/Vitest (`--reporter=json`) 的原生支持，自动提取通过率及失败用例详情。
+   - **通用匹配**：支持 pytest、go test 等主流框架的文本特征识别。
+   - **精准定位**：自动识别报错文件及行号，为 Agent 提供精准的修复上下文。
+3. **闭环自愈链路**：测试任务完成后，系统会自动调用 `inject_log_and_send` 将结构化报告回传。Agent 收到报告后可立即分析原因并生成修复代码。
+
+### 使用示例
+在对话中通过 task-line 触发：
+```markdown
+[nvim-task-line:current]
+[nvim-subtask:test:current] [cmd] npm test -- --reporter=json
+[nvim-subtask:test:current] [docker] python:3.12 [path] /app [cmd] pytest
+[nvim-task-line-end:current]
+```
+
+### 路线图补完 (AutoLab 专供)
+- [x] `:ci` 异步化重构
+- [x] `:test` 通用测试协议实现
+- [x] 结构化测试报告解析器
+- [x] 测试结果自动回传闭环
+- [ ] 浏览器控制台协议注入 (WIP)
+- [ ] 像素级 UI 还原度对比 (WIP)

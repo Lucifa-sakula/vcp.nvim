@@ -1,6 +1,6 @@
 -- lua/vcp/vcp-plugins/ci.lua
 -- VCP Protocol handler：subtask :ci
--- 基于 Docker 的隔离 CI 执行环境
+-- 基于 Docker 的隔离 CI 执行环境（异步版）
 --
 -- subtask 语法：
 --   [nvim-subtask:ci:Agent] [docker] node:20-alpine [path] /workspace [steps] npm install | npm test
@@ -60,16 +60,61 @@ local function compress_log(raw_output, exit_code)
     return summary
 end
 
+-- 异步执行 docker 命令，完成后通过 on_done 回调返回结果
+local function run_docker_async(docker_cmd, on_done)
+    local stdout_buf = {}
+    local stderr_buf = {}
+
+    vim.fn.jobstart({ "sh", "-c", docker_cmd }, {
+        stdout_buffered = false,
+        stderr_buffered = false,
+        on_stdout = function(_, data, _)
+            for _, line in ipairs(data) do
+                if vim.trim(line) ~= "" then
+                    table.insert(stdout_buf, line)
+                end
+            end
+        end,
+        on_stderr = function(_, data, _)
+            for _, line in ipairs(data) do
+                if vim.trim(line) ~= "" then
+                    table.insert(stderr_buf, "[stderr] " .. line)
+                end
+            end
+        end,
+        on_exit = function(_, exit_code, _)
+            local all_lines = {}
+            for _, l in ipairs(stdout_buf) do table.insert(all_lines, l) end
+            for _, l in ipairs(stderr_buf) do table.insert(all_lines, l) end
+            local raw = table.concat(all_lines, "\n")
+            local result = compress_log(raw, exit_code)
+            vim.schedule(function()
+                on_done(result, exit_code)
+            end)
+        end,
+    })
+end
+
 function M.setup()
     local protocol = require("vcp.protocol")
     protocol.register("ci", function(st, _ctx)
         local docker_cmd = build_docker_cmd(st)
         vim.schedule(function()
-            vim.notify("VCP CI: " .. docker_cmd, vim.log.levels.INFO)
+            vim.notify("VCP CI (async): " .. docker_cmd, vim.log.levels.INFO)
         end)
-        local raw = vim.fn.system(docker_cmd)
-        local exit_code = vim.v.shell_error
-        return compress_log(raw, exit_code)
+
+        -- 异步执行：不阻塞主线程，完成后自动回传日志给 Agent
+        run_docker_async(docker_cmd, function(result, exit_code)
+            vim.notify("VCP CI 完成: " .. (exit_code == 0 and "✓" or "✗"), vim.log.levels.INFO)
+            -- 自动将结果注入对话，触发 Agent 的闭环修复
+            local vcp = require("vcp")
+            if vcp and vcp.inject_log_and_send then
+                vcp.inject_log_and_send(result)
+            end
+        end)
+
+        -- 立即返回"进行中"提示，不阻塞 task-line 执行流
+        return "[CI] 🚀 已异步启动，结果将自动回传..."
     end)
 end
 

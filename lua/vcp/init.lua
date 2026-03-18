@@ -35,6 +35,7 @@ function M.setup(opts)
     require("vcp.vcp-plugins.file_ops").setup(websocket)
     require("vcp.vcp-plugins.ci").setup()
     require("vcp.vcp-plugins.migrate").setup()
+    require("vcp.vcp-plugins.test").setup()
 
     local ws_url = config.ws_url()
     if ws_url and ws_url ~= "" then
@@ -200,8 +201,20 @@ function M.capture_log(cmd, on_done)
     log_capture.buffer  = {}
     log_capture.enabled = true
     local key_patterns = {
+        -- 通用
         "[Ee]rror", "[Ww]arning", "FAIL", "PASS",
-        "Exception", "Traceback", "assert", "✓", "✗", "passed", "failed",
+        "Exception", "Traceback", "assert", "✓", "✗",
+        -- 测试框架：Jest / Vitest
+        "passed", "failed", "skipped", "todo",
+        "PASS ", "FAIL ", "× ", "✗ ",
+        "Expected", "Received", "AssertionError",
+        -- pytest
+        "FAILED", "ERROR", "passed in", "failed in",
+        "short test summary",
+        -- go test
+        "--- FAIL:", "--- PASS:", "FAIL\t", "ok  \t",
+        -- 通用行号标记
+        "at Object", "at async",
     }
     log_capture.job_id = vim.fn.jobstart(cmd, {
         stdout_buffered = false,
