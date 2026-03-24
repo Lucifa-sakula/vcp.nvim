@@ -53,6 +53,7 @@ function M.parse_task_lines(lines, agent_name)
             i = i + 1
             while i <= #lines do
                 local sl = lines[i]
+                -- 遇到结束标记，退出内层循环
                 if sl:match("^%[nvim%-task%-line%-end:") then
                     block.end_ln = i
                     break
@@ -64,6 +65,45 @@ function M.parse_task_lines(lines, agent_name)
                     st.line_no  = i
                     st.raw_line = sl
                     st.checked  = false
+
+                    -- 如果 [set] 存在但行内 content 为空，则收集后续行作为多行 content
+                    -- 判断条件：rest 包含 [set] 且 [set] 后面没有非空内容
+                    local has_set = rest:find("%[set%]", 1, true)
+                    local inline_content = rest:match("%[set%]%s*(.*)")
+                    if has_set and (not inline_content or vim.trim(inline_content) == "") then
+                        -- 收集后续行，直到下一条 subtask 行或 end 标记
+                        local content_lines = {}
+                        i = i + 1
+                        while i <= #lines do
+                            local cl = lines[i]
+                            -- 遇到显式 subtask-end、下一条 subtask 或 task-line-end 则停止
+                            if cl:match("^%[nvim%-subtask%-end:") or
+                               cl:match("^%[nvim%-subtask:") or
+                               cl:match("^%[nvim%-task%-line%-end:") then
+                                -- subtask-end 是配套终止符，直接消耗掉（不退回）
+                                -- 其他两种情况需要退回让外层处理
+                                if not cl:match("^%[nvim%-subtask%-end:") then
+                                    i = i - 1
+                                end
+                                break
+                            end
+                            table.insert(content_lines, cl)
+                            i = i + 1
+                        end
+                        -- 去掉首尾空行，拼接为 content
+                        -- 去头部空行
+                        while #content_lines > 0 and vim.trim(content_lines[1]) == "" do
+                            table.remove(content_lines, 1)
+                        end
+                        -- 去尾部空行
+                        while #content_lines > 0 and vim.trim(content_lines[#content_lines]) == "" do
+                            table.remove(content_lines)
+                        end
+                        if #content_lines > 0 then
+                            st.content = table.concat(content_lines, "\n")
+                        end
+                    end
+
                     table.insert(block.subtasks, st)
                 end
                 i = i + 1

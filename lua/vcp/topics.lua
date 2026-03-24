@@ -76,15 +76,65 @@ end
 function M.append_to_history(agent_id, topic_id, msg)
     local path = config.topic_history_path(agent_id, topic_id)
     local history = utils.read_json(path) or {}
+    local ts = os.time() * 1000
+    local role = msg.role or "user"
+    -- 对齐 VCPChat 的 id 格式：msg_{timestamp}_{role}_{random_hex}
     local entry = {
-        id        = tostring(os.time() * 1000) .. "-" .. tostring(math.random(1000, 9999)),
-        role      = msg.role,
+        id        = "msg_" .. tostring(ts) .. "_" .. role .. "_" .. utils.short_uuid(),
+        role      = role,
         content   = msg.content or "",
         name      = msg.name,
-        timestamp = os.time() * 1000,
+        timestamp = ts,
+        -- 对齐 VCPChat Schema：user 消息带 attachments，assistant 消息带 avatarUrl
+        attachments = (role == "user") and {} or nil,
+        avatarUrl   = (role == "assistant") and (msg.avatarUrl or nil) or nil,
     }
     table.insert(history, entry)
     utils.write_json(path, history)
+end
+
+-- ::time RAG：将 "YYYY-MM-DD" 字符串解析为当天 00:00:00 的 Unix 毫秒时间戳
+local function date_to_ms(date_str)
+    local y, m, d = date_str:match("^(%d%d%d%d)-(%d%d)-(%d%d)$")
+    if not y then return nil end
+    -- os.time 需要 local time table
+    return os.time({ year = tonumber(y), month = tonumber(m), day = tonumber(d),
+                     hour = 0, min = 0, sec = 0 }) * 1000
+end
+
+-- ::time RAG：跨话题日期范围检索
+-- date_start / date_end: "YYYY-MM-DD" 字符串（含首尾两天全天）
+-- 返回：{ topic_id, topic_name, role, content, timestamp } 列表，全局时间升序
+function M.search_all_topics_by_range(agent_id, date_start, date_end)
+    local ts_start = date_to_ms(date_start)
+    local ts_end   = date_to_ms(date_end)
+    if not ts_start or not ts_end then
+        vim.notify("VCPTimeRag: 日期格式错误，应为 YYYY-MM-DD", vim.log.levels.WARN)
+        return {}
+    end
+    -- date_end 取当天末尾（+1天 -1ms）
+    ts_end = ts_end + 86400 * 1000 - 1
+
+    local topic_list = M.list_topics(agent_id)
+    local all = {}
+    for _, t in ipairs(topic_list) do
+        local history = M.load_history(agent_id, t.id)
+        for _, msg in ipairs(history) do
+            if msg.role ~= "system" and type(msg.timestamp) == "number" then
+                if msg.timestamp >= ts_start and msg.timestamp <= ts_end then
+                    table.insert(all, {
+                        topic_id   = t.id,
+                        topic_name = t.name or t.id,
+                        role       = msg.role,
+                        content    = msg.content or "",
+                        timestamp  = msg.timestamp,
+                    })
+                end
+            end
+        end
+    end
+    table.sort(all, function(a, b) return a.timestamp < b.timestamp end)
+    return all
 end
 
 function M.delete_topic(agent_id, topic_id)

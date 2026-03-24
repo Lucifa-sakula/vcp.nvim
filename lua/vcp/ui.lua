@@ -20,6 +20,70 @@ M.state = {
 -- ============================================================
 -- 工具函数
 -- ============================================================
+-- HTML/CSS 语义剥离器：在 Nvim 纯文本环境中剔除所有 HTML/CSS
+local function strip_html(text)
+    if not text or type(text) ~= "string" then return text end
+    -- 0. 将字面量 \n 转义序列统一为真实换行
+    text = text:gsub("\\n", "\n")
+    -- 0.5 style-boom 块：整块抹除，替换为单个空行
+    local NL2 = "\x04\x05\x06"
+    text = text:gsub("\n", NL2)
+    text = text:gsub("%[style%-boom%].-[style%-boom%-end%]", "")
+    text = text:gsub(NL2, "\n")
+    -- 1. 剔除 <style>/<script> 整块（用占位符绕过 Lua 不跨行限制）
+    local NL = "\x01\x02\x03"
+    text = text:gsub("\n", NL)
+    text = text:gsub("<style[^>]*>.-</style>", "")
+    text = text:gsub("<script[^>]*>.-</script>", "")
+    text = text:gsub(NL, "\n")
+    -- 2. 剔除 HTML 注释
+    text = text:gsub("<!%-%-.-%%-->", "")
+    -- 2.5 块级标签 → 换行（保留段落节奏，须在步骤3之前）
+    text = text:gsub("<[Bb][Rr]%s*/?>",       "\n")
+    text = text:gsub("</?[Pp][^>]*>",          "\n")
+    text = text:gsub("</?[Dd][Ii][Vv][^>]*>", "\n")
+    text = text:gsub("</?[Hh][1-6][^>]*>",    "\n")
+    -- 3. 剔除所有 HTML 标签（保留标签内文本）
+    text = text:gsub("<[^>]+>", "")
+    -- 4. 还原常见 HTML 实体
+    text = text:gsub("&nbsp;",  " ")
+    text = text:gsub("&lt;",   "<")
+    text = text:gsub("&gt;",   ">")
+    text = text:gsub("&amp;",  "&")
+    text = text:gsub("&quot;", '"')
+    text = text:gsub("&#39;",  "'")
+    -- 5. 压缩连续空行、去行尾空白（最多保留一个空行）
+    text = text:gsub("\n\n+", "\n\n")
+    text = text:gsub("[ \t]+\n", "\n")
+    text = text:gsub("[ \t]+$", "")
+    return text
+end
+
+-- 压缩 buffer 中连续空行：最多保留1个空行（即上下隔一行）
+local function compact_blank_lines(buf)
+    if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local out = {}
+    local blank_count = 0
+    for _, l in ipairs(lines) do
+        if l:match("^%s*$") then
+            blank_count = blank_count + 1
+            if blank_count <= 1 then
+                table.insert(out, l)
+            end
+            -- 超过1个连续空行：丢弃
+        else
+            blank_count = 0
+            table.insert(out, l)
+        end
+    end
+    if #out ~= #lines then
+        vim.bo[buf].modifiable = true
+        vim.api.nvim_buf_set_lines(buf, 0, -1, false, out)
+        vim.bo[buf].modifiable = false
+    end
+end
+
 local function flatten(raw)
     local out = {}
     for _, item in ipairs(raw) do
@@ -69,6 +133,8 @@ end
 -- 语义块识别（含 task-line 块）
 -- ============================================================
 local function process_message_content(content, agent_name)
+    -- 在所有渲染路径的入口处剥离 HTML/CSS，保证 Nvim 只看到纯文本
+    content = strip_html(content)
     content = protocol.resolve_agent_placeholders(content, agent_name)
     local lines = vim.split(content, "\n")
     local processed = {}
@@ -97,6 +163,14 @@ local function process_message_content(content, agent_name)
                 i = i + 1
             end
             table.insert(processed, { type = "vcp-tool-info", original = block })
+
+        elseif line:match("^%[style%-boom%]") then
+            -- style-boom 块：整体跳过，渲染为单个空行
+            while i <= #lines do
+                if lines[i]:match("^%[style%-boom%-end%]") then break end
+                i = i + 1
+            end
+            table.insert(processed, { type = "text", content = "" })
 
         elseif line:match("^%[nvim%-task%-line:") then
             local block_lines = { line }
@@ -140,10 +214,36 @@ local function segments_to_lines(segments, agent_name)
         elseif seg.type == "task-line" then
             table.insert(out, "[task-line:" .. name .. "]")
             if seg.block then
-                for _, st in ipairs(seg.block.subtasks) do
+                for idx, st in ipairs(seg.block.subtasks) do
                     local checkbox = st.checked and "[x]" or "[ ]"
-                    local summary = st.path or st.cmd or (st.steps and table.concat(st.steps, " | ")) or ""
+                    local summary = st.path or st.cmd or (st.steps and st.steps[1]) or ""
+                    -- checkbox 行：列<=4 勾选，列>4 展开详情
                     table.insert(out, string.format("  %s :%s %s", checkbox, st.type, summary))
+                    -- 子任务详情折叠块
+                    table.insert(out, string.format("[subtask-detail:%d:%s]", idx, name))
+                    if st.path    then table.insert(out, "    path:    " .. st.path) end
+                    if st.symbol  then table.insert(out, "    symbol:  " .. st.symbol) end
+                    if st.cmd     then table.insert(out, "    cmd:     " .. st.cmd) end
+                    if st.content then
+                        table.insert(out, "    content:")
+                        for _, cl in ipairs(vim.split(st.content, "\n", { plain = true })) do
+                            table.insert(out, "      " .. cl)
+                        end
+                    end
+                    if st.steps then
+                        table.insert(out, "    steps:")
+                        for si, sv in ipairs(st.steps) do
+                            table.insert(out, string.format("      %d. %s", si, sv))
+                        end
+                    end
+                    if st.env then
+                        local env_str = {}
+                        for k, v in pairs(st.env) do table.insert(env_str, k .. "=" .. v) end
+                        table.insert(out, "    env:     " .. table.concat(env_str, ", "))
+                    end
+                    if st.docker   then table.insert(out, "    docker:  " .. st.docker) end
+                    if st.rollback then table.insert(out, "    rollback:" .. st.rollback) end
+                    table.insert(out, string.format("[subtask-detail-end:%d:%s]", idx, name))
                 end
             else
                 for _, l in ipairs(seg.original) do table.insert(out, l) end
@@ -230,17 +330,25 @@ function M.render_history(history)
 
     vim.api.nvim_buf_set_lines(buf, 0, -1, false, flatten(raw))
     vim.bo[buf].modifiable = false
+    compact_blank_lines(buf)
     vim.bo[buf].filetype = "markdown"
 
     local win = M.state.history_win
     vim.wo[win].foldmethod   = "expr"
     vim.wo[win].foldexpr     = "v:lua.VCPFoldExpr(v:lnum)"
-    vim.wo[win].foldlevel    = 0
+    vim.wo[win].foldlevel    = 1
     vim.wo[win].foldminlines = 0
     vim.wo[win].foldtext     = "v:lua.VCPFoldText()"
 
     _G.VCPFoldExpr = function(lnum)
         local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
+        -- task-line 块：level 1
+        if line:match("^%[task%-line:[^%]]+%]$") then return ">1" end
+        if line:match("^%[task%-line%-end:[^%]]+%]$") then return "<1" end
+        -- subtask-detail 块：level 2（嵌套在 task-line 内）
+        if line:match("^%[subtask%-detail:%d+:[^%]]+%]$") then return ">2" end
+        if line:match("^%[subtask%-detail%-end:%d+:[^%]]+%]$") then return "<2" end
+        -- 其他顶层块（vcp-tool、nvim-code 等）：level 1
         if line:match("^%[%a[%a%-]*:[^%]]+%]$") and not line:match("%-end:") then return ">1" end
         if line:match("^%[%a[%a%-]*%-end:[^%]]+%]$") then return "<1" end
         return "="
@@ -258,16 +366,49 @@ function M.render_history(history)
         if vim.trim(line) == "[reroll]" then
             M.do_reroll(); return
         end
-        if line:match("^%s+%[[ x]%]%s+:") then
-            M.toggle_subtask_checkbox(lnum); return
+        -- task-line 头行：za toggle（奇数展开，偶数折叠）
+        if line:match("^%[task%-line:") then
+            pcall(function() vim.cmd("normal! za") end)
+            return
         end
-        vim.cmd("normal! za")
+
+        -- task-line 尾行 / subtask-detail 标记行：静默忽略
+        if line:match("^%[task%-line%-end:") then return end
+        if line:match("^%[subtask%-detail") then return end
+
+        -- subtask checkbox 行：按列决定行为
+        --   "  [ ] :set /path..."  列0~4(0-indexed) → 勾选/取消；列>4 → 展开/折叠详情
+        if line:match("^%s*%[[ x]%]%s*:") then
+            local col = vim.api.nvim_win_get_cursor(M.state.history_win)[2]
+            if col <= 4 then
+                M.toggle_subtask_checkbox(lnum)
+            else
+                -- 光标跳到下一行的 subtask-detail 头行执行 za，再跳回来
+                local next_lnum = lnum + 1
+                local total = vim.api.nvim_buf_line_count(buf)
+                if next_lnum <= total then
+                    local next_line = vim.api.nvim_buf_get_lines(buf, next_lnum - 1, next_lnum, false)[1] or ""
+                    if next_line:match("^%[subtask%-detail:") then
+                        vim.api.nvim_win_set_cursor(M.state.history_win, { next_lnum, 0 })
+                        pcall(function() vim.cmd("normal! za") end)
+                        vim.api.nvim_win_set_cursor(M.state.history_win, { lnum, col })
+                    end
+                end
+            end
+            return
+        end
+
+        -- 其余行：za，E490 静默忽略
+        local ok, err = pcall(function() vim.cmd("normal! za") end)
+        if not ok then
+            vim.notify("[vcp] No fold at cursor: " .. tostring(err), vim.log.levels.DEBUG)
+        end
     end, opts)
 
     vim.keymap.set("n", "<Space>", function()
         local lnum = vim.api.nvim_win_get_cursor(M.state.history_win)[1]
         local line = vim.api.nvim_buf_get_lines(buf, lnum - 1, lnum, false)[1] or ""
-        if line:match("^%s+%[[ x]%]%s+:") then M.toggle_subtask_checkbox(lnum) end
+        if line:match("^%s*%[[ x]%]%s*:") then M.toggle_subtask_checkbox(lnum) end
     end, opts)
 
     vim.keymap.set("n", "a", function()
@@ -393,7 +534,7 @@ function M.sync_checkbox_state_from_buf()
             current_block = M.state.task_blocks[i]
         elseif line:match("^%[task%-line%-end:") then
             current_block = nil
-        elseif current_block and line:match("^%s+%[[ x]%]%s+:") then
+        elseif current_block and line:match("^%s*%[[ x]%]%s*:") then
             subtask_idx = subtask_idx + 1
             if current_block.subtasks[subtask_idx] then
                 current_block.subtasks[subtask_idx].checked = line:find("%[x%]") ~= nil
@@ -610,6 +751,7 @@ function M.stream_append(chunk)
         vim.api.nvim_buf_set_lines(buf, lc, lc, false, { parts[i] })
     end
     vim.bo[buf].modifiable = false
+    compact_blank_lines(buf)
     if M.state.history_win and vim.api.nvim_win_is_valid(M.state.history_win) then
         vim.api.nvim_win_set_cursor(M.state.history_win, { vim.api.nvim_buf_line_count(buf), 0 })
     end
@@ -644,9 +786,195 @@ function M.append_assistant_message(content)
     local count = vim.api.nvim_buf_line_count(buf)
     vim.api.nvim_buf_set_lines(buf, count, count, false, lines)
     vim.bo[buf].modifiable = false
+    compact_blank_lines(buf)
     if M.state.history_win and vim.api.nvim_win_is_valid(M.state.history_win) then
         vim.api.nvim_win_set_cursor(M.state.history_win, { vim.api.nvim_buf_line_count(buf), 0 })
     end
+end
+
+-- ============================================================
+-- 源码隔离带协议 (Isolation Belt Protocol)
+-- 设计原则：
+--   · 每条隔离带有唯一编号 [VCP_ERR_REGION:N]
+--   · 由 lint 日记触发注入，自动分配最大编号+1
+--   · 按编号精准拆除（改到哪里拆哪里），拆除后剩余编号自动重排
+--   · :VCPErrRegion [n] 无参数列出索引，有参数跳转到第n条
+--   · :VCPClearErr n    必须提供编号，防止误操作一次性清空
+-- ============================================================
+
+-- 内部：扫描 buffer 中所有隔离带，返回 { n, start_ln, end_ln, preview } 列表
+local function scan_err_regions(buf)
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    local regions = {}
+    local cur_region = nil
+    for i, l in ipairs(lines) do
+        local n = l:match("^%[VCP_ERR_REGION:(%d+)%]$")
+        if n then
+            cur_region = { n = tonumber(n), start_ln = i, end_ln = nil, preview = "" }
+        elseif cur_region and l:match("^%[VCP_ERR_REGION_END:(%d+)%]$") then
+            cur_region.end_ln = i
+            table.insert(regions, cur_region)
+            cur_region = nil
+        elseif cur_region and cur_region.preview == "" and l:match("^-- ") and not l:match("^-- ⚠") then
+            -- 取第一条实际报错行作为预览
+            cur_region.preview = l:sub(4, 72)
+        end
+    end
+    return regions
+end
+
+-- 注入：lint 日记调用此函数，自动分配编号追加到 buffer 末尾
+function M.inject_err_region(err_text)
+    local buf = M.state.history_buf
+    if not buf or not vim.api.nvim_buf_is_valid(buf) then
+        vim.notify("VCP: history buffer 不可用，隔离带注入失败", vim.log.levels.ERROR); return
+    end
+    -- 计算新编号 = 现有最大编号 + 1
+    local regions = scan_err_regions(buf)
+    local new_n = 1
+    for _, r in ipairs(regions) do
+        if r.n >= new_n then new_n = r.n + 1 end
+    end
+    local lines = {
+        "",
+        string.format("[VCP_ERR_REGION:%d]", new_n),
+        string.format("-- ⚠ 隔离带 #%d — 修复此 Bug 后执行 :VCPClearErr %d 拆除", new_n, new_n),
+    }
+    for _, l in ipairs(vim.split(err_text, "\n", { plain = true })) do
+        if vim.trim(l) ~= "" then
+            table.insert(lines, "-- " .. l)
+        end
+    end
+    table.insert(lines, string.format("[VCP_ERR_REGION_END:%d]", new_n))
+    table.insert(lines, "")
+    vim.bo[buf].modifiable = true
+    local count = vim.api.nvim_buf_line_count(buf)
+    vim.api.nvim_buf_set_lines(buf, count, count, false, lines)
+    vim.bo[buf].modifiable = false
+    vim.notify(
+        string.format("VCP: 隔离带 #%d 已注入，修复后执行 :VCPClearErr %d 拆除", new_n, new_n),
+        vim.log.levels.WARN)
+end
+
+-- 拆除：按编号精准拆除单条隔离带，剩余编号自动重排
+function M.clear_err_region(n)
+    local buf = M.state.history_buf
+    if not buf or not vim.api.nvim_buf_is_valid(buf) then
+        vim.notify("VCP: history buffer 不可用", vim.log.levels.ERROR); return
+    end
+    if not n or type(n) ~= "number" then
+        vim.notify("VCP: :VCPClearErr 需要提供编号，如 :VCPClearErr 1", vim.log.levels.WARN); return
+    end
+    local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+    -- 删除第 n 号隔离带的所有行
+    local new_lines = {}
+    local inside = false
+    local found = false
+    for _, l in ipairs(lines) do
+        local sn = l:match("^%[VCP_ERR_REGION:(%d+)%]$")
+        local en = l:match("^%[VCP_ERR_REGION_END:(%d+)%]$")
+        if sn and tonumber(sn) == n then
+            inside = true; found = true
+        elseif en and tonumber(en) == n then
+            inside = false
+        elseif not inside then
+            table.insert(new_lines, l)
+        end
+    end
+    if not found then
+        vim.notify(string.format("VCP: 未找到隔离带 #%d", n), vim.log.levels.WARN); return
+    end
+    -- 重排剩余编号：扫描并将编号 > n 的全部减一
+    local renumbered = {}
+    local in_region = false
+    local old_n_cur = nil
+    for _, l in ipairs(new_lines) do
+        local sn = l:match("^%[VCP_ERR_REGION:(%d+)%]$")
+        local en = l:match("^%[VCP_ERR_REGION_END:(%d+)%]$")
+        if sn and tonumber(sn) > n then
+            old_n_cur = tonumber(sn)
+            in_region = true
+            table.insert(renumbered, string.format("[VCP_ERR_REGION:%d]", old_n_cur - 1))
+        elseif en and in_region and tonumber(en) == old_n_cur then
+            in_region = false
+            table.insert(renumbered, string.format("[VCP_ERR_REGION_END:%d]", old_n_cur - 1))
+            -- 同步更新提示行中的编号
+        elseif in_region and l:match("^%-%- ⚠ 隔离带 #") then
+            table.insert(renumbered, l:gsub("#%d+", "#" .. (old_n_cur - 1)):gsub(":VCPClearErr %d+", ":VCPClearErr " .. (old_n_cur - 1)))
+        else
+            table.insert(renumbered, l)
+        end
+    end
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, -1, false, renumbered)
+    vim.bo[buf].modifiable = false
+    vim.notify(string.format("VCP: 隔离带 #%d 已拆除，剩余编号已重排", n), vim.log.levels.INFO)
+end
+
+-- 导航：无参数时列出所有隔离带索引；有参数时跳转到第 n 条
+function M.goto_err_region(n)
+    local buf = M.state.history_buf
+    local win = M.state.history_win
+    if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
+    if not win or not vim.api.nvim_win_is_valid(win) then return end
+    local regions = scan_err_regions(buf)
+    if #regions == 0 then
+        vim.notify("VCP: 当前没有错误隔离带", vim.log.levels.INFO); return
+    end
+    if not n then
+        -- 列出所有隔离带索引
+        local index_lines = { "VCP 错误隔离带索引：" }
+        for _, r in ipairs(regions) do
+            table.insert(index_lines, string.format(
+                "  #%d (L%d) %s", r.n, r.start_ln, r.preview ~= "" and r.preview or "(无预览)"))
+        end
+        vim.notify(table.concat(index_lines, "\n"), vim.log.levels.INFO)
+        return
+    end
+    -- 跳转到第 n 条
+    local target = nil
+    for _, r in ipairs(regions) do
+        if r.n == n then target = r.start_ln; break end
+    end
+    if target then
+        vim.api.nvim_set_current_win(win)
+        vim.api.nvim_win_set_cursor(win, { target, 0 })
+        vim.notify(string.format("VCP: 跳转到隔离带 #%d (L%d)", n, target), vim.log.levels.INFO)
+    else
+        vim.notify(string.format("VCP: 未找到隔离带 #%d", n), vim.log.levels.WARN)
+    end
+end
+
+-- ::time RAG：在 history buffer 顶部注入日期范围切片视图
+-- date_start / date_end: "YYYY-MM-DD" 字符串
+function M.show_time_rag(date_start, date_end)
+    local buf = M.state.history_buf
+    if not buf or not vim.api.nvim_buf_is_valid(buf) then return end
+    local topics = require("vcp.topics")
+    local hits = topics.search_all_topics_by_range(
+        M.state.agent_id, date_start, date_end)
+    if #hits == 0 then
+        vim.notify("VCP ::time: 该日期范围内无消息", vim.log.levels.INFO); return
+    end
+    local range_label = (date_start == date_end)
+        and date_start
+        or  (date_start .. " ~ " .. date_end)
+    local lines = {
+        "[VCP_TIME_RAG]",
+        string.format("-- ⏱ ::time %s，共 %d 条", range_label, #hits),
+    }
+    for _, h in ipairs(hits) do
+        local ts = os.date("%m-%d %H:%M", math.floor(h.timestamp / 1000))
+        local preview = h.content:sub(1, 80):gsub("\n", " ")
+        table.insert(lines, string.format(
+            "  [%s][%s][%s] %s", ts, h.topic_name or h.topic_id, h.role, preview))
+    end
+    table.insert(lines, "[VCP_TIME_RAG_END]")
+    table.insert(lines, "")
+    vim.bo[buf].modifiable = true
+    vim.api.nvim_buf_set_lines(buf, 0, 0, false, lines)
+    vim.bo[buf].modifiable = false
+    vim.notify(string.format("VCP ::time: 注入 %d 条", #hits), vim.log.levels.INFO)
 end
 
 -- ============================================================

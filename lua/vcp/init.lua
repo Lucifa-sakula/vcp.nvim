@@ -31,6 +31,48 @@ function M.setup(opts)
 
     vim.api.nvim_create_user_command("VCPAgent", M.select_agent, {})
 
+    -- 隔离带协议命令
+    -- :VCPErrRegion       → 列出所有隔离带索引
+    -- :VCPErrRegion 2     → 跳转到第2条隔离带
+    vim.api.nvim_create_user_command("VCPErrRegion", function(opts)
+        local n = tonumber(vim.trim(opts.args))
+        require("vcp.ui").goto_err_region(n)
+    end, {
+        nargs = "?",
+        desc  = "列出/跳转错误隔离带索引。无参数=列出，有参数=跳转到第n条",
+    })
+
+    -- :VCPClearErr 1      → 拆除第1条隔离带，剩余编号重排
+    -- 必须提供编号，防止误操作
+    vim.api.nvim_create_user_command("VCPClearErr", function(opts)
+        local n = tonumber(vim.trim(opts.args))
+        if not n then
+            vim.notify("VCP: 用法：:VCPClearErr <编号>，如 :VCPClearErr 1", vim.log.levels.WARN)
+            return
+        end
+        require("vcp.ui").clear_err_region(n)
+    end, {
+        nargs = 1,
+        desc  = "按编号拆除单条隔离带，剩余编号自动重排",
+    })
+
+    -- ::time RAG 命令
+    -- 用法：:VCPTimeRag YYYY-MM-DD YYYY-MM-DD
+    --   检索两个日期之间（含首尾）的所有跨话题历史消息，注入 history buffer 顶部
+    vim.api.nvim_create_user_command("VCPTimeRag", function(opts)
+        local args = vim.split(vim.trim(opts.args), "%s+")
+        local date_start = args[1]
+        local date_end   = args[2] or args[1]   -- 只传一个日期则检索当天
+        if not date_start or date_start == "" then
+            vim.notify("VCPTimeRag 用法：:VCPTimeRag YYYY-MM-DD [YYYY-MM-DD]", vim.log.levels.WARN)
+            return
+        end
+        require("vcp.ui").show_time_rag(date_start, date_end)
+    end, {
+        nargs = "+",
+        desc  = "::time RAG：按日期范围检索跨话题历史消息并注入视图",
+    })
+
     -- 依赖倒置：各插件自行注册 subtask handler
     require("vcp.vcp-plugins.file_ops").setup(websocket)
     require("vcp.vcp-plugins.ci").setup()

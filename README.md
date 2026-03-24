@@ -106,8 +106,11 @@ VCP_DATA_ROOT=/home/user/path/to/VCPChat
 
 VCP 自动感知当前编辑器打开的文件，通过 `[nvim-view]` 协议标记将文件内容折叠注入上下文，Agent 知晓文件存在但默认不展开（视觉折叠）。
 
-- **全量替换**：光标移至 `[nvim-code:AgentName]` 折叠块，按 `a`，选择 `1. Replace entire file`。
+按 `a` 应用代码块时提供三种模式：
+
+- **全量替换**：选择 `1. Replace entire file`，替换整个文件并全文重排版。
 - **光标处插入**：先在编辑器中定位目标行，切回聊天窗口按 `a`，选择 `2. Insert at cursor`。
+- **LSP 符号替换**：选择 `3. Replace specific function/class (LSP)`，通过 LSP 查询当前文件所有函数/类符号，精准定位替换目标并局部重排版。
 
 ---
 
@@ -219,7 +222,28 @@ end)
 
 ---
 
-### 8. VCP 协议标记参考
+### 8. [style-boom] HTML 样式隔离协议
+
+Agent 输出带 HTML 样式的富文本回复时，将整个样式块包裹在 `[style-boom]...[style-boom-end]` 标签内：
+
+```
+[style-boom]
+<div id="vcp-root" style="...">
+  ...富文本内容...
+</div>
+[style-boom-end]
+```
+
+- **VCPChat GUI 侧**：正常渲染 HTML，完整呈现样式
+- **Nvim 侧**：整块识别并丢弃，渲染为单个空行，不留任何 HTML 残留
+
+此协议在两条路径均有保障：
+- `strip_html()`（历史加载路径）：步骤 0.5 用占位符绕过跨行限制，整块 pattern 抹除
+- `process_message_content()`（流式路径）：识别行首 `[style-boom]`，跳至 `[style-boom-end]`，输出空行
+
+---
+
+### 9. VCP 协议标记参考
 
 #### 自然上下文标记（无需 Agent 标识，插件自动注入）
 
@@ -238,6 +262,7 @@ end)
 | `[nvim-code:Agent]` | 代码块（`a` 键应用到编辑器） |
 | `[nvim-read:Agent] [path] /abs/path` | 请求读取文件并注入上下文 |
 | `[nvim-log:Agent]...[nvim-log-end:Agent]` | 执行日志块 |
+| `[style-boom]...[style-boom-end]` | HTML 样式隔离块（Nvim 侧丢弃，GUI 侧渲染） |
 
 ---
 
@@ -262,7 +287,7 @@ lua/vcp/
 ├── init.lua          # 入口：Agent/话题选择、消息发送、nvim-read/log 处理
 ├── config.lua        # 配置加载（config.env + setup() 参数）
 ├── topics.lua        # 话题/历史管理、contextDepth 窗口截断
-├── ui.lua            # TUI 渲染：折叠、流式、复选框、F5/reroll
+├── ui.lua            # TUI 渲染：折叠、流式、复选框、F5/reroll、空行压缩
 ├── protocol.lua      # 纯文本协议解析引擎（依赖倒置核心）
 ├── websocket.lua     # WebSocket 客户端（分布式节点连接）
 ├── utils/            # JSON 读写、工具函数
@@ -291,6 +316,9 @@ lua/vcp/
 - [x] `[nvim-read]` 按需文件注入
 - [x] `[nvim-log]` 执行日志捕获与压缩注入
 - [x] `contextDepth` 上下文轮次截断（本地历史完整保留）
+- [x] `[style-boom]` HTML 样式隔离协议（Nvim 侧整块丢弃，GUI 侧正常渲染）
+- [x] LSP 符号感知代码替换（精准定位函数/类 + 局部重排版）
+- [x] Nvim buffer 空行兜底压缩（`compact_blank_lines`，最多保留1个连续空行）
 - [ ] 后端协议级上下文折叠（`[nvim-view]` token 级按需展开，需后端支持）
 - [ ] Vim help 格式文档
 - [ ] 演示录屏
